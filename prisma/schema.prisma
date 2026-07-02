@@ -31,6 +31,7 @@ model PasswordResetOTP {
   otp       String
   expiresAt DateTime
   verified  Boolean  @default(false)
+  verifiedAt DateTime?
 
   user User @relation(fields: [userId], references: [id])
 

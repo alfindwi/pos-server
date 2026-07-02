@@ -7,5 +7,8 @@ export const authRouter = Router();
 
 authRouter.post("/login", authController.login);
 authRouter.post("/register", authentication, authorize("SUPER_ADMIN"), authController.register);
-authRouter.post("/reset-password", authController.requestPasswordReset);
+authRouter.post("/forgot-password", authController.forgotPasswordReset);
+authRouter.post("/verify-otp", authController.verifyOTP);
+authRouter.post("/reset-password", authController.resetPassword);
+
 

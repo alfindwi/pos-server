@@ -1,9 +1,15 @@
-import { LoginDto, RegisterDto } from "../dto/authDto";
 import bcrypt from "bcrypt";
-import { prisma } from "../libs/prisma";
 import jwt from "jsonwebtoken";
-import { transporter } from "../libs/mailer";
+import {
+  LoginDto,
+  RegisterDto,
+  ResetPasswordDto,
+  VerifyOTPDto,
+} from "../dto/authDto";
+import { prisma } from "../libs/prisma";
 import { emailQueue } from "../queue/emailQueue";
+import crypto from "crypto";
+import { AppError } from "../libs/error";
 
 export const register = async (data: RegisterDto, createdById: number) => {
   try {
@@ -19,7 +25,7 @@ export const register = async (data: RegisterDto, createdById: number) => {
     });
 
     if (existingUser) {
-      throw new Error("Email atau username sudah digunakan");
+      throw new AppError("Email atau username sudah digunakan");
     }
 
     const user = await prisma.user.create({
@@ -30,7 +36,7 @@ export const register = async (data: RegisterDto, createdById: number) => {
         fullName: data.fullName,
 
         isActive: true,
-        createdById: createdById || null,
+        createdById,
       },
       select: {
         id: true,
@@ -44,11 +50,11 @@ export const register = async (data: RegisterDto, createdById: number) => {
 
     return user;
   } catch (error) {
-    if (error instanceof Error) {
+    if (error instanceof AppError) {
       throw error;
     }
 
-    throw new Error("Internal Server Error");
+    throw new AppError("Internal Server AppError");
   }
 };
 
@@ -71,31 +77,33 @@ export const login = async (data: LoginDto) => {
     });
 
     if (!user) {
-      throw new Error("Username/email atau password salah");
+      throw new AppError("Username/email atau password salah");
     }
 
     if (!user.isActive) {
-      throw new Error("Akun tidak aktif");
+      throw new AppError("Akun tidak dapat digunakan");
     }
 
     const isPasswordValid = await bcrypt.compare(data.password, user.password);
 
     if (!isPasswordValid) {
-      throw new Error("Username/email atau password salah");
+      throw new AppError("Username/email atau password salah");
     }
 
-    await prisma.user.update({
-      where: {
-        id: user.id,
-      },
-      data: {
-        lastLoginAt: new Date(),
-      },
-    });
+    await Promise.all([
+      prisma.user.update({
+        where: {
+          id: user.id,
+        },
+        data: {
+          lastLoginAt: new Date(),
+        },
+      }),
+    ]);
 
     const secret = process.env.JWT_SECRET;
     if (!secret) {
-      throw new Error("JWT_SECRET_NOT_SET");
+      throw new AppError("JWT_SECRET_NOT_SET");
     }
 
     const token = jwt.sign(
@@ -117,10 +125,10 @@ export const login = async (data: LoginDto) => {
       token,
     };
   } catch (error) {
-    if (error instanceof Error) {
+    if (error instanceof AppError) {
       throw error;
     }
-    throw new Error("Internal Server Error");
+    throw new AppError("Internal Server AppError");
   }
 };
 
@@ -133,7 +141,7 @@ export const forgotPassword = async (email: string) => {
     });
 
     if (!user) {
-      throw new Error("Email tidak ditemukan");
+      throw new AppError("Email tidak ditemukan");
     }
 
     await prisma.passwordResetOTP.deleteMany({
@@ -143,10 +151,10 @@ export const forgotPassword = async (email: string) => {
       },
     });
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const otp = crypto.randomInt(100000, 999999).toString();
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
-    const otpHash = bcrypt.hash(otp, 10);
+    const otpHash = await bcrypt.hash(otp, 10);
 
     await prisma.passwordResetOTP.create({
       data: {
@@ -156,21 +164,146 @@ export const forgotPassword = async (email: string) => {
       },
     });
 
-    await emailQueue.add("forgot-password", {
-      email: user.email,
-      otp,
-    });
-
+    await emailQueue.add(
+      "forgot-password",
+      {
+        email: user.email,
+        otp,
+      },
+      {
+        attempts: 3,
+        backoff: {
+          type: "exponential",
+          delay: 3000,
+        },
+      },
+    );
 
     return {
       message: "OTP berhasil dikirim ke email.",
     };
   } catch (error) {
-    if (error instanceof Error) {
+    console.error(error);
+
+    if (error instanceof AppError) {
       throw error;
     }
-    throw new Error("Internal Server Error");
+
+    throw new AppError("Internal Server Error", 500);
   }
 };
 
-export const resetPassword = async (data: any) => {};
+export const verifyOTP = async (data: VerifyOTPDto) => {
+  try {
+    const user = await prisma.user.findUnique({
+      where: {
+        email: data.email,
+      },
+    });
+
+    if (!user) {
+      throw new AppError("Jika email terdaftar, OTP akan dikirim.");
+    }
+
+    const passwordReset = await prisma.passwordResetOTP.findFirst({
+      where: {
+        userId: user.id,
+        verified: false,
+        expiresAt: {
+          gte: new Date(),
+        },
+      },
+    });
+
+    if (!passwordReset) {
+      throw new AppError("OTP tidak valid atau sudah kedaluwarsa");
+    }
+
+    const isOtpValid = await bcrypt.compare(data.otp, passwordReset.otp);
+
+    if (!isOtpValid) {
+      throw new AppError("OTP tidak valid");
+    }
+
+    await prisma.passwordResetOTP.update({
+      where: {
+        id: passwordReset.id,
+      },
+      data: {
+        verified: true,
+        verifiedAt: new Date(),
+      },
+    });
+
+    return {
+      message: "OTP berhasil diverifikasi.",
+    };
+  } catch (error) {
+    if (error instanceof AppError) {
+      throw error;
+    }
+
+    throw new AppError("Internal Server Error", 500);
+  }
+};
+
+export const resetPassword = async (data: ResetPasswordDto) => {
+  try {
+    const user = await prisma.user.findUnique({
+      where: {
+        email: data.email,
+      },
+    });
+
+    if (!user) {
+      throw new AppError("Email tidak ditemukan");
+    }
+
+    const passwordReset = await prisma.passwordResetOTP.findFirst({
+      where: {
+        userId: user.id,
+        verified: true,
+        expiresAt: {
+          gte: new Date(),
+        },
+      },
+    });
+
+    if (!passwordReset) {
+      throw new AppError("OTP tidak valid atau sudah kedaluwarsa");
+    }
+
+    const samePassword = await bcrypt.compare(data.password, user.password);
+
+    if (samePassword) {
+      throw new AppError("Password baru tidak boleh sama");
+    }
+
+    const hashedPassword = await bcrypt.hash(data.password, 10);
+
+    await prisma.$transaction([
+      prisma.user.update({
+        where: {
+          id: user.id,
+        },
+        data: {
+          password: hashedPassword,
+        },
+      }),
+      prisma.passwordResetOTP.delete({
+        where: {
+          id: passwordReset.id,
+        },
+      }),
+    ]);
+
+    return {
+      message: "Password berhasil direset.",
+    };
+  } catch (error) {
+    if (error instanceof AppError) {
+      throw error;
+    }
+    throw new AppError("Internal Server AppError");
+  }
+};

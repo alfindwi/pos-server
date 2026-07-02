@@ -19,3 +19,9 @@ export interface ResetPasswordDto {
     email: string;
     password: string;
 }
+
+export interface VerifyOTPDto {
+    email: string;
+    otp: string;
+}
+
